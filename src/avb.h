@@ -34,4 +34,14 @@ void avb_footer_encode(const struct avb_footer *f, u8 out[AVB_FOOTER_SIZE]);
  */
 int avb_reseal(int slot, const struct part *ramdisk, const char *ramdisk_name, const struct part *vendor, int *changed);
 
+/*
+ * Checks the whole AVB chain rooted at vbmeta_<slot> (top vbmeta, chained
+ * vbmeta partitions, footer blobs, hash and hashtree descriptors) against
+ * the partitions their descriptors name. With fix set, wrong digests, trees,
+ * flags and signatures are rebuilt and re-signed with the AOSP test key, and
+ * chain descriptors repointed at it. *changed gets the number of vbmeta
+ * images re-sealed.
+ */
+int avb_bootchain(int slot, bool fix, int *changed);
+
 #endif
