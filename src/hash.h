@@ -33,4 +33,15 @@ void sha1_init(struct sha1 *s);
 void sha1_update(struct sha1 *s, const void *buf, size_t n);
 void sha1_final(struct sha1 *s, u8 digest[20]);
 
+struct sha512 {
+	u64 state[8];
+	u64 bytes;
+	u8 block[128];
+	size_t fill;
+};
+
+void sha512_init(struct sha512 *s);
+void sha512_update(struct sha512 *s, const void *buf, size_t n);
+void sha512_final(struct sha512 *s, u8 digest[64]);
+
 #endif

@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "bctl.h"
+#include "avb.h"
 #include "install.h"
 #include "payload.h"
 #include "rominfo.h"
@@ -32,6 +33,8 @@ static int usage(void)
 	      "      --bootloader            also write the zip's lk/preloader\n"
 	      "      --dry-run               show the plan, write nothing\n"
 	      "  verify ZIP                  check a ROM zip's data before installing it\n"
+	      "  avb-check a|b|other         check the whole AVB chain and re-seal what is wrong\n"
+	      "      --check                 only report (no writes)\n"
 	      "  setup [options]             split userdata so each slot has its own data\n"
 	      "      --size N[M|G]           space for the second ROM (default: half)\n"
 	      "      --owner a|b             slot that gets the new data (default: the other)\n"
@@ -276,6 +279,26 @@ static int cmd_verify(const char *zip)
 	return r;
 }
 
+static int cmd_avb_check(int argc, char **argv)
+{
+	int slot = -1;
+	bool check = false;
+	for (int i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--check")) {
+			check = true;
+		} else if (argv[i][0] != '-' && slot < 0) {
+			if ((slot = parse_slot(argv[i])) < 0)
+				return usage();
+		} else {
+			return usage();
+		}
+	}
+	if (slot < 0)
+		return usage(); /* a slot is required; never assume the running one */
+	int changed = 0;
+	return avb_bootchain(slot, !check, &changed);
+}
+
 /* ---- setup / remove ---- */
 
 static int cmd_setup(int argc, char **argv)
@@ -497,6 +520,8 @@ int main(int argc, char **argv)
 		return cmd_install(n, rest);
 	if (!strcmp(cmd, "verify") && n == 1)
 		return cmd_verify(rest[0]);
+	if (!strcmp(cmd, "avb-check"))
+		return cmd_avb_check(n, rest);
 	if (!strcmp(cmd, "setup"))
 		return cmd_setup(n, rest);
 	if (!strcmp(cmd, "remove"))
