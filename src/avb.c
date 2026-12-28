@@ -25,6 +25,8 @@
 
 #define KEY_BYTES 256
 #define LIMBS (KEY_BYTES / 4)
+#define MAX_LIMBS 256 /* RSA-8192 */
+#define MAX_KEY_BYTES 1024
 
 static void put_be64(void *p, u64 v)
 {
@@ -63,48 +65,49 @@ void avb_footer_encode(const struct avb_footer *f, u8 out[AVB_FOOTER_SIZE])
 
 /* ---- RSA-2048 PKCS#1 v1.5 signing with the test key ---- */
 
-static void limbs_from_be(u32 *l, const u8 *be)
+static void limbs_from_be(u32 *l, const u8 *be, int n)
 {
-	for (int i = 0; i < LIMBS; i++)
-		l[i] = get_be32(be + KEY_BYTES - 4 * (i + 1));
+	for (int i = 0; i < n; i++)
+		l[i] = get_be32(be + 4 * (n - 1 - i));
 }
 
-static void limbs_to_be(u8 *be, const u32 *l)
+static void limbs_to_be(u8 *be, const u32 *l, int n)
 {
-	for (int i = 0; i < LIMBS; i++)
-		put_be32(be + KEY_BYTES - 4 * (i + 1), l[i]);
+	for (int i = 0; i < n; i++)
+		put_be32(be + 4 * (n - 1 - i), l[i]);
 }
 
 /* r = a * b / 2^2048 mod n (Montgomery, CIOS); n0inv = -1/n mod 2^32. */
-static void mont_mul(u32 *r, const u32 *a, const u32 *b, const u32 *n, u32 n0inv)
+static void mont_mul(u32 *r, const u32 *a, const u32 *b, const u32 *n, u32 n0inv, int limbs)
 {
-	u32 t[LIMBS + 2] = {0};
-	for (int i = 0; i < LIMBS; i++) {
+	u32 t[MAX_LIMBS + 2];
+	memset(t, 0, (size_t)(limbs + 2) * sizeof(u32));
+	for (int i = 0; i < limbs; i++) {
 		u64 c = 0;
-		for (int j = 0; j < LIMBS; j++) {
+		for (int j = 0; j < limbs; j++) {
 			c += (u64)t[j] + (u64)a[j] * b[i];
 			t[j] = (u32)c;
 			c >>= 32;
 		}
-		c += t[LIMBS];
-		t[LIMBS] = (u32)c;
-		t[LIMBS + 1] = (u32)(c >> 32);
+		c += t[limbs];
+		t[limbs] = (u32)c;
+		t[limbs + 1] = (u32)(c >> 32);
 
 		u32 m = t[0] * n0inv;
 		c = ((u64)t[0] + (u64)m * n[0]) >> 32;
-		for (int j = 1; j < LIMBS; j++) {
+		for (int j = 1; j < limbs; j++) {
 			c += (u64)t[j] + (u64)m * n[j];
 			t[j - 1] = (u32)c;
 			c >>= 32;
 		}
-		c += t[LIMBS];
-		t[LIMBS - 1] = (u32)c;
-		t[LIMBS] = t[LIMBS + 1] + (u32)(c >> 32);
+		c += t[limbs];
+		t[limbs - 1] = (u32)c;
+		t[limbs] = t[limbs + 1] + (u32)(c >> 32);
 	}
-	bool ge = t[LIMBS] != 0;
+	bool ge = t[limbs] != 0;
 	if (!ge) {
 		ge = true;
-		for (int i = LIMBS - 1; i >= 0; i--)
+		for (int i = limbs - 1; i >= 0; i--)
 			if (t[i] != n[i]) {
 				ge = t[i] > n[i];
 				break;
@@ -112,13 +115,13 @@ static void mont_mul(u32 *r, const u32 *a, const u32 *b, const u32 *n, u32 n0inv
 	}
 	if (ge) {
 		u64 borrow = 0;
-		for (int i = 0; i < LIMBS; i++) {
+		for (int i = 0; i < limbs; i++) {
 			u64 d = (u64)t[i] - n[i] - borrow;
 			t[i] = (u32)d;
 			borrow = (d >> 32) & 1;
 		}
 	}
-	memcpy(r, t, LIMBS * 4);
+	memcpy(r, t, (size_t)limbs * 4);
 }
 
 static void rsa_sign(const u8 digest[32], u8 sig[KEY_BYTES])
@@ -136,18 +139,18 @@ static void rsa_sign(const u8 digest[32], u8 sig[KEY_BYTES])
 
 	u32 n[LIMBS], rr[LIMBS], m[LIMBS], one[LIMBS] = {1}, x[LIMBS], am[LIMBS];
 	u32 n0inv = get_be32(testkey_avb_public + 4);
-	limbs_from_be(n, testkey_avb_public + 8);
-	limbs_from_be(rr, testkey_avb_public + 8 + KEY_BYTES);
-	limbs_from_be(m, em);
-	mont_mul(am, m, rr, n, n0inv);  /* m in Montgomery form */
-	mont_mul(x, one, rr, n, n0inv); /* 1 in Montgomery form */
+	limbs_from_be(n, testkey_avb_public + 8, LIMBS);
+	limbs_from_be(rr, testkey_avb_public + 8 + KEY_BYTES, LIMBS);
+	limbs_from_be(m, em, LIMBS);
+	mont_mul(am, m, rr, n, n0inv, LIMBS);  /* m in Montgomery form */
+	mont_mul(x, one, rr, n, n0inv, LIMBS); /* 1 in Montgomery form */
 	for (int i = 0; i < KEY_BYTES * 8; i++) {
-		mont_mul(x, x, x, n, n0inv);
+		mont_mul(x, x, x, n, n0inv, LIMBS);
 		if (testkey_d[i / 8] & (0x80 >> (i % 8)))
-			mont_mul(x, x, am, n, n0inv);
+			mont_mul(x, x, am, n, n0inv, LIMBS);
 	}
-	mont_mul(x, x, one, n, n0inv);
-	limbs_to_be(sig, x);
+	mont_mul(x, x, one, n, n0inv, LIMBS);
+	limbs_to_be(sig, x, LIMBS);
 }
 
 /* ---- the images vbmeta describes ---- */
@@ -667,4 +670,664 @@ int avb_reseal(int slot, const struct part *ramdisk, const char *ramdisk_name, c
 				       : rs.saw_vendor ? ramdisk_name : "vendor");
 	*changed = rs.changed;
 	return r;
+}
+
+/* ---- whole-chain check and re-seal (avb-check) ---- */
+
+struct alg_info {
+	const char *name;
+	bool sha512;
+	int bits;
+};
+
+static const struct alg_info *alg_info(u32 type)
+{
+	static const struct alg_info a[] = {
+		[1] = {"SHA256_RSA2048", false, 2048}, [2] = {"SHA256_RSA4096", false, 4096},
+		[3] = {"SHA256_RSA8192", false, 8192}, [4] = {"SHA512_RSA2048", true, 2048},
+		[5] = {"SHA512_RSA4096", true, 4096},  [6] = {"SHA512_RSA8192", true, 8192},
+	};
+	return type && type < ARRAY_SIZE(a) ? &a[type] : NULL;
+}
+
+/* Verifies a vbmeta signature with an AVB public key blob (header, n, rr). */
+static bool rsa_verify(const u8 *pub, size_t publen, u32 alg_type, const u8 *sig, size_t siglen,
+		       const u8 *digest, size_t dlen)
+{
+	const struct alg_info *ai = alg_info(alg_type);
+	if (!ai || dlen != (ai->sha512 ? 64 : 32))
+		return false;
+	int bytes = ai->bits / 8, limbs = bytes / 4;
+	if (publen != (size_t)(8 + 2 * bytes) || siglen != (size_t)bytes ||
+	    get_be32(pub) != (u32)ai->bits)
+		return false;
+	u32 n0inv = get_be32(pub + 4), n[MAX_LIMBS], rr[MAX_LIMBS], s[MAX_LIMBS], am[MAX_LIMBS];
+	u32 x[MAX_LIMBS], one[MAX_LIMBS], out[MAX_LIMBS];
+	memset(one, 0, sizeof(one));
+	memset(out, 0, sizeof(out));
+	one[0] = 1;
+	limbs_from_be(n, pub + 8, limbs);
+	limbs_from_be(rr, pub + 8 + bytes, limbs);
+	limbs_from_be(s, sig, limbs);
+	mont_mul(am, s, rr, n, n0inv, limbs);
+	mont_mul(x, one, rr, n, n0inv, limbs);
+	for (int i = 16; i >= 0; i--) {
+		mont_mul(x, x, x, n, n0inv, limbs);
+		if ((65537 >> i) & 1)
+			mont_mul(x, x, am, n, n0inv, limbs);
+	}
+	mont_mul(out, x, one, n, n0inv, limbs);
+	u8 got[MAX_KEY_BYTES], em[MAX_KEY_BYTES];
+	limbs_to_be(got, out, limbs);
+	static const u8 di256[19] = {0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+				     0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20};
+	static const u8 di512[19] = {0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+				     0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40};
+	const u8 *di = ai->sha512 ? di512 : di256;
+	size_t ps = (size_t)bytes - 3 - 19 - dlen;
+	if ((size_t)bytes < 3 + 19 + dlen)
+		return false;
+	em[0] = 0;
+	em[1] = 1;
+	memset(em + 2, 0xff, ps);
+	em[2 + ps] = 0;
+	memcpy(em + 3 + ps, di, 19);
+	memcpy(em + 3 + ps + 19, digest, dlen);
+	u8 diff = 0;
+	for (int i = 0; i < bytes; i++)
+		diff |= got[i] ^ em[i];
+	return diff == 0;
+}
+
+struct cnode {
+	char base[64], partname[64];
+	struct part own;
+	struct vbmeta v;
+	bool dirty, resigned;
+};
+
+struct hchain {
+	int slot;
+	char suffix;
+	bool fix, quiet;
+	int found, errors, written;
+	bool super_tried, super_open;
+	struct part super;
+	struct lp_metadata m;
+	char stack[8][64];
+};
+
+static void c_super_release(struct hchain *cx)
+{
+	if (cx->super_open) {
+		lp_free(&cx->m);
+		part_close(&cx->super);
+		cx->super_open = false;
+	}
+}
+
+static bool c_super(struct hchain *cx)
+{
+	if (!cx->super_tried) {
+		cx->super_tried = true;
+		if (dev_exists("super") && super_read_slot(&cx->super, cx->fix, cx->slot, &cx->m) == EXIT_OK)
+			cx->super_open = true;
+	}
+	return cx->super_open;
+}
+
+static bool c_try(struct hchain *cx, const char *name, bool write, struct part *out, char *resolved,
+		  size_t cap)
+{
+	if (dev_exists(name)) {
+		if (part_open(out, name, write))
+			return false;
+		snprintf(resolved, cap, "%s", name);
+		return true;
+	}
+	if (c_super(cx)) {
+		int i = lp_find_partition(&cx->m, name);
+		if (i >= 0 && cx->m.parts[i].nextents) {
+			part_logical(out, cx->super.fd, &cx->m.parts[i]);
+			snprintf(resolved, cap, "%s", name);
+			return true;
+		}
+	}
+	return false;
+}
+
+/* A descriptor partition name with the slot suffix first, then plain; physical or a logical super partition. */
+static bool c_resolve(struct hchain *cx, const char *base, bool write, struct part *out, char *resolved,
+		      size_t cap)
+{
+	char cand[128];
+	if (!base[0] || strlen(base) >= 63)
+		return false;
+	snprintf(cand, sizeof(cand), "%s_%c", base, cx->suffix);
+	if (c_try(cx, cand, write, out, resolved, cap))
+		return true;
+	return strcmp(cand, base) && c_try(cx, base, write, out, resolved, cap);
+}
+
+static void c_missing(struct hchain *cx, const char *node, const char *kind, const char *base)
+{
+	out("bad %s: %s %s: partition not found (tried %s_%c and %s)", node, kind, base, base, cx->suffix, base);
+	cx->found++;
+	cx->errors++;
+}
+
+static void c_node_free(struct cnode *n)
+{
+	vbmeta_free(&n->v);
+	part_close(&n->own);
+}
+
+static int c_node_load(struct cnode *n)
+{
+	n->v.part = n->own;
+	n->v.part.own_fd = false;
+	if (n->own.size < 4)
+		return EXIT_BAD_INPUT;
+	u8 magic[4];
+	if (part_read(&n->own, magic, 4, 0))
+		return EXIT_IO;
+	u64 room;
+	if (!memcmp(magic, "AVB0", 4)) {
+		n->v.offset = 0;
+		n->v.in_footer = false;
+		room = n->own.size;
+	} else {
+		struct avb_footer f;
+		if (avb_footer_read(&n->own, &f))
+			return EXIT_BAD_INPUT;
+		n->v.offset = f.vbmeta_offset;
+		n->v.in_footer = true;
+		n->v.footer = f;
+		room = n->own.size - AVB_FOOTER_SIZE - n->v.offset;
+	}
+	return vbmeta_load_blob(&n->v, room);
+}
+
+static void c_sig(struct hchain *cx, struct cnode *n, const u8 *chain_key, size_t chain_key_len,
+		  bool *dirty)
+{
+	const u8 *h = n->v.blob;
+	u32 type = get_be32(h + 28);
+	if (!type) {
+		if (!cx->quiet)
+			out("ok %s: unsigned", n->partname);
+		return;
+	}
+	const struct alg_info *ai = alg_info(type);
+	if (!ai) {
+		out("bad %s: signature: unsupported algorithm %u", n->partname, type);
+		cx->found++;
+		if (cx->fix)
+			*dirty = true;
+		else
+			cx->errors++;
+		return;
+	}
+	u64 auth = get_be64(h + 12), aux = get_be64(h + 20);
+	u64 hoff = get_be64(h + 32), hsz = get_be64(h + 40), soff = get_be64(h + 48), ssz = get_be64(h + 56);
+	u64 ko = get_be64(h + 64), kl = get_be64(h + 72);
+	if (hoff > auth || hsz > auth - hoff || soff > auth || ssz > auth - soff || ko > aux || kl > aux - ko) {
+		out("bad %s: signature: header offsets are out of range", n->partname);
+		cx->found++;
+		cx->errors++;
+		return;
+	}
+	const u8 *auxp = n->v.blob + HEADER_SIZE + auth;
+	size_t dlen = ai->sha512 ? 64 : 32;
+	u8 digest[64];
+	if (ai->sha512) {
+		struct sha512 s;
+		sha512_init(&s);
+		sha512_update(&s, n->v.blob, HEADER_SIZE);
+		sha512_update(&s, auxp, (size_t)aux);
+		sha512_final(&s, digest);
+	} else {
+		struct sha256 s;
+		sha256_init(&s);
+		sha256_update(&s, n->v.blob, HEADER_SIZE);
+		sha256_update(&s, auxp, (size_t)aux);
+		sha256_final(&s, digest);
+	}
+	bool ok = hsz == dlen && !memcmp(n->v.blob + HEADER_SIZE + hoff, digest, dlen);
+	const u8 *key = chain_key_len ? chain_key : auxp + ko;
+	size_t key_len = chain_key_len ? chain_key_len : (size_t)kl;
+	if (ok && !rsa_verify(key, key_len, type, n->v.blob + HEADER_SIZE + soff, (size_t)ssz, digest, dlen))
+		ok = false;
+	if (ok) {
+		if (!cx->quiet)
+			out("ok %s: signature %s", n->partname, ai->name);
+		return;
+	}
+	out("bad %s: signature does not verify", n->partname);
+	cx->found++;
+	if (cx->fix)
+		*dirty = true;
+	else
+		cx->errors++;
+}
+
+static void c_hash(struct hchain *cx, struct cnode *n, u8 *d, size_t nb, bool *dirty)
+{
+	u8 *f = d + 16;
+	if (nb < 16 + HASH_FIXED) {
+		out("bad %s: hash descriptor is truncated", n->partname);
+		cx->found++;
+		cx->errors++;
+		return;
+	}
+	u32 nl = get_be32(f + 40), sl = get_be32(f + 44), dl = get_be32(f + 48);
+	if ((u64)HASH_FIXED + nl + sl + dl > nb - 16 || nl >= sizeof(n->base) || dl != 32 ||
+	    strncmp((const char *)f + 8, "sha256", 32)) {
+		out("bad %s: hash descriptor uses an unsupported layout or algorithm", n->partname);
+		cx->found++;
+		cx->errors++;
+		return;
+	}
+	char base[64] = "";
+	if (nl) {
+		memcpy(base, f + HASH_FIXED, nl);
+		base[nl] = 0;
+	}
+	struct part tp;
+	char resolved[64];
+	bool own = nl == 0;
+	if (own) {
+		tp = n->own;
+		tp.own_fd = false;
+		snprintf(base, sizeof(base), "%s", n->base);
+	} else if (!c_resolve(cx, base, false, &tp, resolved, sizeof(resolved))) {
+		c_missing(cx, n->partname, "hash", base);
+		return;
+	}
+	u64 want = get_be64(f), actual = want;
+	if (!strcmp(base, "boot") || !strcmp(base, "vendor_boot")) {
+		u64 bs;
+		if (bootimg_hashed_size(&tp, &bs) == EXIT_OK)
+			actual = bs;
+	}
+	const u8 *salt = f + HASH_FIXED + nl;
+	u8 *digest = (u8 *)salt + sl;
+	if (actual > tp.size) {
+		out("bad %s: hash %s: image size is past the partition end", n->partname, base);
+		cx->found++;
+		cx->errors++;
+		if (!own)
+			part_close(&tp);
+		return;
+	}
+	u8 now[32];
+	int r = image_digest(&tp, actual, salt, sl, now);
+	if (r) {
+		out("bad %s: hash %s: cannot read the partition", n->partname, base);
+		cx->found++;
+		cx->errors++;
+	} else if (want != actual || memcmp(digest, now, 32)) {
+		out("bad %s: hash %s (%llu bytes): %s", n->partname, base, (unsigned long long)actual,
+		    want != actual ? "image size changed and digest differs" : "digest does not match");
+		cx->found++;
+		if (cx->fix) {
+			put_be64(f, actual);
+			memcpy(digest, now, 32);
+			*dirty = true;
+		} else {
+			cx->errors++;
+		}
+	} else if (!cx->quiet) {
+		out("ok %s: hash %s (%llu bytes)", n->partname, base, (unsigned long long)actual);
+	}
+	if (!own)
+		part_close(&tp);
+}
+
+static int c_ht_build(const struct part *p, u64 image_size, u32 bs, bool sha1, const u8 *salt, u32 sl,
+		      u8 **tree, u64 *tsz, u8 root[32])
+{
+	if (!image_size || image_size > p->size || bs < 512 || bs > 65536 || (bs & (bs - 1)))
+		return EXIT_BAD_INPUT;
+	if (image_size <= bs) {
+		u8 *buf = xcalloc(1, bs);
+		int r = part_read(p, buf, (size_t)image_size, 0);
+		if (!r)
+			salted_digest(sha1, salt, sl, buf, bs, root);
+		free(buf);
+		*tree = NULL;
+		*tsz = 0;
+		return r;
+	}
+	return hashtree(p, image_size, bs, sha1, salt, sl, tree, tsz, root);
+}
+
+static void c_hashtree(struct hchain *cx, struct cnode *n, u8 *d, size_t nb, bool *dirty)
+{
+	u8 *f = d + 16;
+	if (nb < 16 + HASHTREE_FIXED) {
+		out("bad %s: hashtree descriptor is truncated", n->partname);
+		cx->found++;
+		cx->errors++;
+		return;
+	}
+	u32 nl = get_be32(f + 88), sl = get_be32(f + 92), rl = get_be32(f + 96);
+	if ((u64)HASHTREE_FIXED + nl + sl + rl > nb - 16 || nl >= 63) {
+		out("bad %s: hashtree descriptor lengths are out of range", n->partname);
+		cx->found++;
+		cx->errors++;
+		return;
+	}
+	bool sha1 = !strncmp((const char *)f + 56, "sha1", 32);
+	if ((!sha1 && strncmp((const char *)f + 56, "sha256", 32)) || (rl != 0 && rl != (sha1 ? 20u : 32u))) {
+		out("bad %s: hashtree descriptor uses an unsupported hash algorithm", n->partname);
+		cx->found++;
+		cx->errors++;
+		return;
+	}
+	u64 image_size = get_be64(f + 4), tree_offset = get_be64(f + 12), tree_size = get_be64(f + 20);
+	u32 bs = get_be32(f + 28);
+	if (bs != get_be32(f + 32)) {
+		out("bad %s: hashtree descriptor block sizes differ", n->partname);
+		cx->found++;
+		cx->errors++;
+		return;
+	}
+	char base[64] = "";
+	if (nl) {
+		memcpy(base, f + HASHTREE_FIXED, nl);
+		base[nl] = 0;
+	}
+	struct part tp;
+	char resolved[64];
+	bool own = nl == 0;
+	if (own) {
+		tp = n->own;
+		tp.own_fd = false;
+		snprintf(base, sizeof(base), "%s", n->base);
+	} else if (!c_resolve(cx, base, cx->fix, &tp, resolved, sizeof(resolved))) {
+		c_missing(cx, n->partname, "hashtree", base);
+		return;
+	}
+	const u8 *salt = f + HASHTREE_FIXED + nl;
+	u8 *root = (u8 *)salt + sl;
+	if (image_size > tp.size || tree_offset < image_size || tree_offset > tp.size ||
+	    tree_size > tp.size - tree_offset) {
+		out("bad %s: hashtree %s: layout is past the partition end", n->partname, base);
+		cx->found++;
+		cx->errors++;
+		if (!own)
+			part_close(&tp);
+		return;
+	}
+	u8 *tree = NULL;
+	u64 tsz = 0;
+	u8 now[32];
+	int r = c_ht_build(&tp, image_size, bs, sha1, salt, sl, &tree, &tsz, now);
+	if (r || tsz != tree_size) {
+		out("bad %s: hashtree %s: %s", n->partname, base,
+		    r ? "cannot read or build the tree" : "tree size does not match the descriptor");
+		cx->found++;
+		cx->errors++;
+		free(tree);
+		if (!own)
+			part_close(&tp);
+		return;
+	}
+	bool root_ok = rl == 0 || !memcmp(root, now, rl), tree_ok = true;
+	if (tsz) {
+		u8 *disk = xmalloc((size_t)tsz);
+		if (part_read(&tp, disk, (size_t)tsz, tree_offset) || memcmp(disk, tree, (size_t)tsz))
+			tree_ok = false;
+		free(disk);
+	}
+	if (root_ok && tree_ok) {
+		if (!cx->quiet)
+			out("ok %s: hashtree %s (%llu bytes, tree %llu bytes at %llu)", n->partname, base,
+			    (unsigned long long)image_size, (unsigned long long)tsz,
+			    (unsigned long long)tree_offset);
+		free(tree);
+		if (!own)
+			part_close(&tp);
+		return;
+	}
+	out("bad %s: hashtree %s: %s%s", n->partname, base, !root_ok ? "root digest differs" : "",
+	    !tree_ok ? " tree data differs" : "");
+	cx->found++;
+	if (!cx->fix) {
+		cx->errors++;
+	} else if (tsz && (r = part_write(&tp, tree, (size_t)tsz, tree_offset))) {
+		cx->errors++;
+	} else {
+		if (tsz)
+			r = part_sync(&tp);
+		if (r) {
+			cx->errors++;
+		} else {
+			put_be32(f + 36, 0);
+			put_be64(f + 40, 0);
+			put_be64(f + 48, 0);
+			if (rl)
+				memcpy(root, now, rl);
+			*dirty = true;
+		}
+	}
+	free(tree);
+	if (!own)
+		part_close(&tp);
+}
+
+static void c_process(struct hchain *cx, struct cnode *n, bool top, const u8 *chain_key,
+		      size_t chain_key_len, int depth);
+
+static void c_chain(struct hchain *cx, struct cnode *n, const u8 *d, size_t nb, bool *desc_dirty, int depth)
+{
+	const u8 *f = d + 16;
+	if (nb < 16 + CHAIN_FIXED) {
+		out("bad %s: chain descriptor is truncated", n->partname);
+		cx->found++;
+		cx->errors++;
+		desc_append(&n->v, d, nb);
+		return;
+	}
+	u32 nl = get_be32(f + 4), kl = get_be32(f + 8);
+	if ((u64)CHAIN_FIXED + nl + kl > nb - 16 || nl == 0 || nl >= 63 || kl == 0) {
+		out("bad %s: chain descriptor lengths are out of range", n->partname);
+		cx->found++;
+		cx->errors++;
+		desc_append(&n->v, d, nb);
+		return;
+	}
+	char base[64];
+	memcpy(base, f + CHAIN_FIXED, nl);
+	base[nl] = 0;
+	const u8 *key = f + CHAIN_FIXED + nl;
+	struct part cp;
+	char resolved[64];
+	if (!c_resolve(cx, base, cx->fix, &cp, resolved, sizeof(resolved))) {
+		c_missing(cx, n->partname, "chain", base);
+		desc_append(&n->v, d, nb);
+		return;
+	}
+	struct cnode child;
+	memset(&child, 0, sizeof(child));
+	snprintf(child.base, sizeof(child.base), "%s", base);
+	snprintf(child.partname, sizeof(child.partname), "%s", resolved);
+	child.own = cp;
+	if (c_node_load(&child)) {
+		out("bad %s: chain %s: %s holds no vbmeta image", n->partname, base, resolved);
+		cx->found++;
+		cx->errors++;
+		c_node_free(&child);
+		desc_append(&n->v, d, nb);
+		return;
+	}
+	int found_before = cx->found, errors_before = cx->errors;
+	c_process(cx, &child, false, key, kl, depth + 1);
+	bool resigned = child.resigned;
+	if (cx->found == found_before && cx->errors == errors_before && !cx->quiet)
+		out("ok %s: chain %s -> %s", n->partname, base, resolved);
+	c_node_free(&child);
+	if (resigned && !(kl == sizeof(testkey_avb_public) && !memcmp(key, testkey_avb_public, kl))) {
+		size_t body = CHAIN_FIXED + (size_t)nl + sizeof(testkey_avb_public);
+		size_t len = 16 + ALIGN_UP(body, 8);
+		u8 *c = xcalloc(1, len);
+		put_be64(c, TAG_CHAIN);
+		put_be64(c + 8, len - 16);
+		memcpy(c + 16, f, CHAIN_FIXED);
+		put_be32(c + 16 + 8, sizeof(testkey_avb_public));
+		memcpy(c + 16 + CHAIN_FIXED, f + CHAIN_FIXED, nl);
+		memcpy(c + 16 + CHAIN_FIXED + nl, testkey_avb_public, sizeof(testkey_avb_public));
+		desc_append(&n->v, c, len);
+		free(c);
+		*desc_dirty = true;
+	} else {
+		desc_append(&n->v, d, nb);
+	}
+}
+
+static void c_process(struct hchain *cx, struct cnode *n, bool top, const u8 *chain_key,
+		      size_t chain_key_len, int depth)
+{
+	const u8 *h = n->v.blob;
+	u64 auth = get_be64(h + 12), aux = get_be64(h + 20);
+	u64 doff = get_be64(h + 96), dsz = get_be64(h + 104);
+	if (n->v.len < HEADER_SIZE || n->v.len != (u64)HEADER_SIZE + auth + aux || auth > MAX_BLOB ||
+	    aux > MAX_BLOB || doff > aux || dsz > aux - doff || depth >= (int)ARRAY_SIZE(cx->stack)) {
+		out("bad %s: vbmeta header is malformed", n->partname);
+		cx->found++;
+		cx->errors++;
+		return;
+	}
+	for (int i = 0; i < depth; i++) {
+		if (!strcmp(cx->stack[i], n->partname)) {
+			out("bad %s: vbmeta chain loops", n->partname);
+			cx->found++;
+			cx->errors++;
+			return;
+		}
+	}
+	snprintf(cx->stack[depth], sizeof(cx->stack[depth]), "%s", n->partname);
+	bool dirty = false;
+	c_sig(cx, n, chain_key, chain_key_len, &dirty);
+	if (top) {
+		u32 flags = get_be32(n->v.blob + FLAGS_OFF);
+		if (flags & (FLAG_HASHTREE_DISABLED | FLAG_VERIFICATION_DISABLED)) {
+			out("bad %s: flags %u disable verification", n->partname, flags);
+			cx->found++;
+			if (cx->fix) {
+				put_be32(n->v.blob + FLAGS_OFF,
+					 flags & ~(FLAG_HASHTREE_DISABLED | FLAG_VERIFICATION_DISABLED));
+				dirty = true;
+			} else {
+				cx->errors++;
+			}
+		}
+	}
+	n->v.desc = NULL;
+	n->v.desc_len = 0;
+	const u8 *dbase = n->v.blob + HEADER_SIZE + auth + doff;
+	u64 off = 0;
+	bool malformed = false;
+	while (off + 16 <= dsz) {
+		const u8 *d = dbase + off;
+		u64 tag = get_be64(d), body = get_be64(d + 8);
+		if (body > dsz - off - 16) {
+			out("bad %s: a descriptor runs past the descriptor area", n->partname);
+			cx->found++;
+			cx->errors++;
+			malformed = true;
+			break;
+		}
+		size_t nb = (size_t)(16 + body);
+		if (tag == TAG_HASH) {
+			c_hash(cx, n, (u8 *)d, nb, &dirty);
+			desc_append(&n->v, d, nb);
+		} else if (tag == TAG_HASHTREE) {
+			c_hashtree(cx, n, (u8 *)d, nb, &dirty);
+			desc_append(&n->v, d, nb);
+		} else if (tag == TAG_CHAIN) {
+			c_chain(cx, n, d, nb, &dirty, depth);
+		} else {
+			desc_append(&n->v, d, nb);
+		}
+		off += nb;
+	}
+	if (!malformed && off != dsz) {
+		out("bad %s: trailing bytes in the descriptor area", n->partname);
+		cx->found++;
+		cx->errors++;
+		malformed = true;
+	}
+	if (dirty && cx->fix && !malformed) {
+		bool signed_key = get_be32(n->v.blob + 28) != 0 || !n->v.in_footer;
+		if (vbmeta_sign_write(&n->v)) {
+			out("bad %s: re-sealing failed", n->partname);
+			cx->errors++;
+		} else {
+			cx->written++;
+			n->resigned = signed_key;
+			out("re-sealed %s", n->partname);
+		}
+	}
+}
+
+static int c_pass(int slot, bool fix, bool quiet, int *found, int *errors, int *written)
+{
+	struct hchain cx;
+	memset(&cx, 0, sizeof(cx));
+	cx.slot = slot;
+	cx.suffix = slot_letter(slot);
+	cx.fix = fix;
+	cx.quiet = quiet;
+	struct cnode top;
+	memset(&top, 0, sizeof(top));
+	snprintf(top.base, sizeof(top.base), "vbmeta");
+	struct part own;
+	char resolved[64];
+	if (!c_resolve(&cx, "vbmeta", fix, &own, resolved, sizeof(resolved))) {
+		out("bad vbmeta: partition not found (tried vbmeta_%c and vbmeta)", slot_letter(slot));
+		cx.found++;
+		cx.errors++;
+	} else {
+		snprintf(top.partname, sizeof(top.partname), "%s", resolved);
+		top.own = own;
+		if (c_node_load(&top)) {
+			out("bad %s: holds no vbmeta image", top.partname);
+			cx.found++;
+			cx.errors++;
+			c_node_free(&top);
+		} else {
+			c_process(&cx, &top, true, NULL, 0, 0);
+			c_node_free(&top);
+		}
+	}
+	c_super_release(&cx);
+	*found = cx.found;
+	*errors = cx.errors;
+	*written = cx.written;
+	return EXIT_OK;
+}
+
+int avb_bootchain(int slot, bool fix, int *changed)
+{
+	int found = 0, errors = 0, written = 0;
+	*changed = 0;
+	c_pass(slot, fix, false, &found, &errors, &written);
+	if (fix && found > 0 && errors == 0) {
+		int f2 = 0, e2 = 0, w2 = 0;
+		c_pass(slot, false, true, &f2, &e2, &w2);
+		if (f2 || e2) {
+			out("verification after re-sealing failed: %d problem(s) remain", f2 + e2);
+			*changed = written;
+			return EXIT_BAD_INPUT;
+		}
+		out("verified: re-sealed %d vbmeta image(s); the boot chain now matches", written);
+	} else if (found || errors) {
+		out("boot chain has %d problem(s); %s", found, fix ? "not all could be fixed" : "run without --check to re-seal");
+	}
+	*changed = written;
+	if (errors || (!fix && found))
+		return EXIT_BAD_INPUT;
+	return EXIT_OK;
 }

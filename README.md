@@ -60,6 +60,7 @@ From a shell (root), the same as the app does:
 twinslot status
 twinslot verify /sdcard/Download/rom.zip
 twinslot install /sdcard/Download/rom.zip --wipe     # into the slot that is not running
+twinslot avb-check a                                 # verify the whole boot chain, re-seal if wrong
 twinslot switch other && reboot
 ```
 
@@ -96,6 +97,11 @@ on purpose, and it is not a secret anyone could leak.
 TwinSlot does **not** check who signed a ROM zip. It checks every operation's sha256 against the zip's own
 manifest, which catches a damaged download but not a forged ROM, the same as flashing a zip in a custom
 recovery. Get ROMs from people you trust.
+
+`twinslot avb-check a|b|other [--check]` follows the chain from `vbmeta_<slot>` through every chained
+vbmeta image and footer blob, checking signatures and all hash/hashtree targets (partition names come from
+the descriptors with the slot suffix, physical or logical in `super`; a missing one is an error). Wrong
+digests, trees, flags and signatures are rebuilt and re-signed with the AOSP test key; `--check` only reports.
 
 ## If a flash is cut off
 
