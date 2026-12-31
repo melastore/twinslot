@@ -12,7 +12,7 @@ THIRD_PARTY := \
 	third_party/lz4/lz4.c third_party/lz4/lz4hc.c \
 	third_party/zstd/zstddeclib.c \
 	third_party/xz/xz_crc32.c third_party/xz/xz_crc64.c \
-	third_party/xz/xz_dec_lzma2.c third_party/xz/xz_dec_stream.c \
+	third_party/xz/xz_dec_bcj.c third_party/xz/xz_dec_lzma2.c third_party/xz/xz_dec_stream.c \
 	$(addprefix third_party/bzip2/,blocksort.c bzlib.c compress.c crctable.c decompress.c huffman.c randtable.c)
 
 INCLUDES := -Isrc -Ithird_party/lz4 -Ithird_party/zstd -Ithird_party/bzip2 -Ithird_party/xz
